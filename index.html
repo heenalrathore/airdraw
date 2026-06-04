@@ -1,0 +1,693 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Neon Air Draw — Write, Pick & Place in the Air</title>
+
+    <!-- MediaPipe Hands + Camera utils (CDN, no build step needed) -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        :root {
+            --bg-dark: #0a0a0f;
+            --glass-bg: rgba(20, 20, 30, 0.55);
+            --glass-border: rgba(255, 255, 255, 0.12);
+            --neon-blue: #00f3ff;
+            --neon-pink: #ff00ea;
+            --neon-green: #00ff66;
+            --text-main: #ffffff;
+            --text-muted: #8892b0;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+            -webkit-user-select: none;
+            user-select: none;
+        }
+
+        html, body {
+            width: 100%;
+            height: 100%;
+            background: var(--bg-dark);
+            color: var(--text-main);
+            overflow: hidden;
+        }
+
+        .app {
+            position: fixed;
+            inset: 0;
+        }
+
+        /* Mirrored webcam as faded background */
+        #webcam {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1);
+            opacity: 0.28;
+            z-index: 1;
+        }
+
+        /* Drawing canvas mirrored coords are handled in JS, so NO css mirror here */
+        #canvas {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 2;
+        }
+
+        /* ---------- Top bar ---------- */
+        .topbar {
+            position: absolute;
+            top: 18px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 10;
+            display: flex;
+            gap: 18px;
+            align-items: center;
+            flex-wrap: wrap;
+            justify-content: center;
+            background: var(--glass-bg);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            border: 1px solid var(--glass-border);
+            border-radius: 18px;
+            padding: 12px 22px;
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+            max-width: 95vw;
+        }
+
+        .group {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .group .label {
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            color: var(--text-muted);
+        }
+
+        .swatches {
+            display: flex;
+            gap: 7px;
+            align-items: center;
+        }
+
+        .swatch {
+            width: 26px;
+            height: 26px;
+            border-radius: 50%;
+            cursor: pointer;
+            border: 2px solid transparent;
+            transition: transform .15s, border-color .15s;
+        }
+
+        .swatch:hover { transform: scale(1.15); }
+
+        .swatch.active {
+            border-color: #fff;
+            transform: scale(1.12);
+            box-shadow: 0 0 10px rgba(255, 255, 255, .6);
+        }
+
+        input[type="color"] {
+            border: none;
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            cursor: pointer;
+            background: none;
+            padding: 0;
+        }
+        input[type="color"]::-webkit-color-swatch-wrapper { padding: 0; }
+        input[type="color"]::-webkit-color-swatch { border: 2px solid transparent; border-radius: 50%; }
+
+        input[type="range"] {
+            accent-color: var(--neon-blue);
+            cursor: pointer;
+            width: 90px;
+        }
+
+        .btn {
+            background: rgba(255, 255, 255, .08);
+            border: 1px solid var(--glass-border);
+            color: #fff;
+            padding: 8px 14px;
+            border-radius: 10px;
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 600;
+            transition: all .2s;
+        }
+        .btn:hover { background: rgba(255, 255, 255, .18); transform: translateY(-1px); }
+        .btn.danger { color: var(--neon-pink); border-color: rgba(255, 0, 234, .35); }
+        .btn.danger:hover { background: rgba(255, 0, 234, .12); }
+
+        .status {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 14px;
+            border-radius: 50px;
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: .5px;
+            background: #444;
+            transition: all .25s;
+            min-width: 110px;
+            justify-content: center;
+        }
+        .status .dot { width: 9px; height: 9px; border-radius: 50%; background: #fff; }
+        .st-draw  { background: var(--neon-blue);  color: #001318; box-shadow: 0 0 12px var(--neon-blue); }
+        .st-grab  { background: var(--neon-green);  color: #002b12; box-shadow: 0 0 12px var(--neon-green); }
+        .st-erase { background: #ff2d55; color: #fff; box-shadow: 0 0 12px #ff2d55; }
+        .st-pause { background: #ffcc00; color: #1a1500; box-shadow: 0 0 12px #ffcc00; }
+        .st-idle  { background: #555; color: #fff; }
+
+        /* ---------- Gesture guide (bottom) ---------- */
+        .guide {
+            position: absolute;
+            bottom: 18px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 10;
+            display: flex;
+            gap: 22px;
+            background: var(--glass-bg);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            border: 1px solid var(--glass-border);
+            border-radius: 16px;
+            padding: 12px 22px;
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+            font-size: 13px;
+            flex-wrap: wrap;
+            justify-content: center;
+            max-width: 95vw;
+        }
+        .guide .item { display: flex; align-items: center; gap: 8px; color: var(--text-muted); }
+        .guide .item b { color: var(--text-main); font-weight: 600; }
+        .guide .emoji { font-size: 20px; }
+
+        /* ---------- Start / loading overlay ---------- */
+        .overlay {
+            position: absolute;
+            inset: 0;
+            z-index: 50;
+            background: radial-gradient(circle at 50% 40%, #14142a, var(--bg-dark));
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 22px;
+            text-align: center;
+            padding: 24px;
+        }
+        .overlay h1 {
+            font-size: clamp(2rem, 6vw, 3.2rem);
+            background: linear-gradient(90deg, var(--neon-blue), var(--neon-pink));
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+            text-shadow: 0 0 30px rgba(0, 243, 255, .25);
+        }
+        .overlay p { color: var(--text-muted); max-width: 560px; line-height: 1.6; }
+        .start-btn {
+            background: linear-gradient(135deg, var(--neon-blue), #0088ff);
+            color: #001318;
+            border: none;
+            padding: 14px 36px;
+            border-radius: 12px;
+            font-weight: 700;
+            font-size: 1.05rem;
+            cursor: pointer;
+            box-shadow: 0 0 24px rgba(0, 243, 255, .45);
+            transition: all .25s;
+        }
+        .start-btn:hover { transform: translateY(-2px); box-shadow: 0 0 36px rgba(0, 243, 255, .7); }
+        .spinner {
+            width: 52px; height: 52px;
+            border: 4px solid rgba(0, 243, 255, .15);
+            border-top-color: var(--neon-blue);
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        .hidden { display: none !important; }
+        .err { color: #ff6b8a; font-size: 14px; max-width: 480px; }
+    </style>
+</head>
+
+<body>
+    <div class="app">
+        <video id="webcam" autoplay playsinline muted></video>
+        <canvas id="canvas"></canvas>
+
+        <!-- Top control bar -->
+        <div class="topbar hidden" id="topbar">
+            <div class="group">
+                <span class="label">Color</span>
+                <div class="swatches" id="swatches">
+                    <div class="swatch active" style="background:#00f3ff" data-color="#00f3ff"></div>
+                    <div class="swatch" style="background:#ff00ea" data-color="#ff00ea"></div>
+                    <div class="swatch" style="background:#00ff66" data-color="#00ff66"></div>
+                    <div class="swatch" style="background:#ffd400" data-color="#ffd400"></div>
+                    <div class="swatch" style="background:#ff3b30" data-color="#ff3b30"></div>
+                    <div class="swatch" style="background:#ffffff" data-color="#ffffff"></div>
+                    <input type="color" id="picker" value="#00f3ff" title="Custom color">
+                </div>
+            </div>
+            <div class="group">
+                <span class="label">Size</span>
+                <input type="range" id="size" min="3" max="34" value="8">
+            </div>
+            <div class="group">
+                <button class="btn" id="undoBtn" title="Undo last stroke">↶ Undo</button>
+                <button class="btn danger" id="clearBtn" title="Clear everything">✕ Clear</button>
+            </div>
+            <div class="group">
+                <span class="status st-idle" id="status"><span class="dot"></span>Ready</span>
+            </div>
+        </div>
+
+        <!-- Gesture guide -->
+        <div class="guide hidden" id="guide">
+            <div class="item"><span class="emoji">☝️</span><span><b>Index up</b> · Draw</span></div>
+            <div class="item"><span class="emoji">✌️</span><span><b>Two fingers</b> · Grab &amp; move a word</span></div>
+            <div class="item"><span class="emoji">🖐️</span><span><b>Open palm</b> · Erase</span></div>
+            <div class="item"><span class="emoji">✊</span><span><b>Fist</b> · Pause</span></div>
+        </div>
+
+        <!-- Start overlay -->
+        <div class="overlay" id="startScreen">
+            <h1>Neon Air Draw</h1>
+            <p>Write words in the air with your finger and any color. Then pinch up two fingers to
+               <b>pick a word, drag it anywhere, and place it</b> — and keep writing new things.
+               Works entirely in your browser using your webcam.</p>
+            <button class="start-btn" id="startBtn">Enable Camera &amp; Start</button>
+            <div class="err hidden" id="startErr"></div>
+        </div>
+
+        <!-- Loading overlay -->
+        <div class="overlay hidden" id="loadingScreen">
+            <div class="spinner"></div>
+            <h3>Loading hand-tracking model…</h3>
+            <p>First load downloads the AI model — give it a few seconds.</p>
+        </div>
+    </div>
+
+    <script>
+    (function () {
+        "use strict";
+
+        // ---------- DOM ----------
+        const video = document.getElementById('webcam');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const topbar = document.getElementById('topbar');
+        const guide = document.getElementById('guide');
+        const statusEl = document.getElementById('status');
+        const swatches = document.getElementById('swatches');
+        const picker = document.getElementById('picker');
+        const sizeSlider = document.getElementById('size');
+        const startScreen = document.getElementById('startScreen');
+        const loadingScreen = document.getElementById('loadingScreen');
+        const startBtn = document.getElementById('startBtn');
+        const startErr = document.getElementById('startErr');
+        const undoBtn = document.getElementById('undoBtn');
+        const clearBtn = document.getElementById('clearBtn');
+
+        // ---------- Geometry helpers ----------
+        const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+        // ---------- App state ----------
+        const state = {
+            // Each stroke: { id, points:[{x,y}], color, width, tx, ty }
+            // tx/ty are the placement offset applied when moved.
+            strokes: [],
+            current: null,        // stroke being drawn
+            mode: 'IDLE',         // IDLE | DRAW | GRAB | ERASE | PAUSE
+            color: '#00f3ff',
+            brush: 8,
+            // grab session
+            grabIds: [],          // ids of strokes picked up
+            grabStart: null,      // {x,y} hand position when grab started
+            grabInitial: null,    // map id -> {tx,ty} at grab start
+            cursor: null,         // {x,y} current fingertip on canvas
+            handSeen: false
+        };
+
+        const GRAB_RADIUS_FRAC = 0.16;   // fraction of screen width = cluster pickup radius
+        const ERASE_RADIUS_FRAC = 0.055;
+
+        // ---------- Canvas sizing ----------
+        function resize() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resize);
+        resize();
+
+        // ---------- UI: color & size ----------
+        swatches.addEventListener('click', (e) => {
+            const sw = e.target.closest('.swatch');
+            if (!sw) return;
+            document.querySelectorAll('.swatch').forEach(s => s.classList.remove('active'));
+            sw.classList.add('active');
+            state.color = sw.getAttribute('data-color');
+            picker.value = toHex(state.color);
+        });
+        picker.addEventListener('input', (e) => {
+            document.querySelectorAll('.swatch').forEach(s => s.classList.remove('active'));
+            state.color = e.target.value;
+        });
+        sizeSlider.addEventListener('input', (e) => { state.brush = parseInt(e.target.value, 10); });
+        undoBtn.addEventListener('click', () => { state.strokes.pop(); });
+        clearBtn.addEventListener('click', () => { state.strokes = []; state.current = null; });
+
+        function toHex(c) {
+            // pass-through for hex; named/white already hex here
+            return c.length === 7 ? c : '#00f3ff';
+        }
+
+        // ---------- Gesture analysis (single hand) ----------
+        function analyze(lm) {
+            // MediaPipe landmark indices
+            const wrist = lm[0];
+            const tips = { index: lm[8], middle: lm[12], ring: lm[16], pinky: lm[20] };
+            const pips = { index: lm[6], middle: lm[10], ring: lm[14], pinky: lm[18] };
+
+            // A finger is "up" if its tip is meaningfully above (smaller y) its pip joint.
+            const up = {
+                index: tips.index.y < pips.index.y - 0.02,
+                middle: tips.middle.y < pips.middle.y - 0.02,
+                ring: tips.ring.y < pips.ring.y - 0.02,
+                pinky: tips.pinky.y < pips.pinky.y - 0.02
+            };
+            const count = up.index + up.middle + up.ring + up.pinky;
+
+            // Fist: every finger curled
+            if (count === 0) return { gesture: 'PAUSE', point: tips.index };
+            // Open palm (3-4 fingers up): erase
+            if (count >= 3) return { gesture: 'ERASE', point: tips.index };
+            // Two fingers (index + middle, ring & pinky down): grab/move
+            if (up.index && up.middle && !up.ring && !up.pinky)
+                return { gesture: 'GRAB', point: tips.index };
+            // Index only: draw
+            if (up.index && !up.middle && !up.ring && !up.pinky)
+                return { gesture: 'DRAW', point: tips.index };
+
+            return { gesture: 'PAUSE', point: tips.index };
+        }
+
+        // Map a normalized MediaPipe point to mirrored canvas coords
+        function toCanvas(p) {
+            return { x: (1 - p.x) * canvas.width, y: p.y * canvas.height };
+        }
+
+        // ---------- Stroke transforms ----------
+        // World-space points of a stroke (apply placement offset)
+        function worldPoints(stroke) {
+            return stroke.points.map(p => ({ x: p.x + stroke.tx, y: p.y + stroke.ty }));
+        }
+        function strokeCenter(stroke) {
+            const pts = stroke.points;
+            let sx = 0, sy = 0;
+            for (const p of pts) { sx += p.x; sy += p.y; }
+            return { x: sx / pts.length + stroke.tx, y: sy / pts.length + stroke.ty };
+        }
+        function minDistToStroke(stroke, pt) {
+            let m = Infinity;
+            for (const p of worldPoints(stroke)) {
+                const d = dist(p, pt);
+                if (d < m) m = d;
+            }
+            return m;
+        }
+
+        // ---------- Mode handlers ----------
+        function startGrab(pt) {
+            const radius = GRAB_RADIUS_FRAC * canvas.width;
+            const ids = [];
+            const initial = {};
+            // Pick up every stroke with any point inside the grab radius (a whole word/cluster)
+            for (const s of state.strokes) {
+                if (minDistToStroke(s, pt) <= radius) {
+                    ids.push(s.id);
+                    initial[s.id] = { tx: s.tx, ty: s.ty };
+                }
+            }
+            // If nothing under the hand, grab the single nearest stroke instead (forgiving)
+            if (ids.length === 0 && state.strokes.length) {
+                let best = null, bd = Infinity;
+                for (const s of state.strokes) {
+                    const d = dist(strokeCenter(s), pt);
+                    if (d < bd) { bd = d; best = s; }
+                }
+                if (best) { ids.push(best.id); initial[best.id] = { tx: best.tx, ty: best.ty }; }
+            }
+            state.grabIds = ids;
+            state.grabStart = pt;
+            state.grabInitial = initial;
+        }
+
+        function updateGrab(pt) {
+            if (!state.grabStart) return;
+            const dx = pt.x - state.grabStart.x;
+            const dy = pt.y - state.grabStart.y;
+            for (const s of state.strokes) {
+                if (state.grabIds.includes(s.id)) {
+                    const init = state.grabInitial[s.id];
+                    s.tx = init.tx + dx;
+                    s.ty = init.ty + dy;
+                }
+            }
+        }
+
+        function endGrab() {
+            state.grabIds = [];
+            state.grabStart = null;
+            state.grabInitial = null;
+        }
+
+        function finishStroke() {
+            if (state.current && state.current.points.length > 1) {
+                state.strokes.push(state.current);
+            }
+            state.current = null;
+        }
+
+        function doErase(pt) {
+            const r = ERASE_RADIUS_FRAC * canvas.width;
+            state.strokes = state.strokes.filter(s => minDistToStroke(s, pt) > r);
+        }
+
+        // ---------- Process one frame of hand results ----------
+        function onResults(results) {
+            // Hide loading once frames flow
+            if (!loadingScreen.classList.contains('hidden')) {
+                loadingScreen.classList.add('hidden');
+                topbar.classList.remove('hidden');
+                guide.classList.remove('hidden');
+            }
+
+            const hasHand = results.multiHandLandmarks && results.multiHandLandmarks.length > 0;
+            const prevMode = state.mode;
+
+            if (!hasHand) {
+                if (prevMode === 'DRAW') finishStroke();
+                if (prevMode === 'GRAB') endGrab();
+                state.mode = 'IDLE';
+                state.cursor = null;
+                state.handSeen = false;
+                render();
+                setStatus('IDLE');
+                return;
+            }
+
+            state.handSeen = true;
+            const lm = results.multiHandLandmarks[0];
+            const { gesture, point } = analyze(lm);
+            const pt = toCanvas(point);
+            state.cursor = pt;
+            state.mode = gesture;
+
+            // Transition cleanup: leaving DRAW or GRAB
+            if (prevMode === 'DRAW' && gesture !== 'DRAW') finishStroke();
+            if (prevMode === 'GRAB' && gesture !== 'GRAB') endGrab();
+
+            if (gesture === 'DRAW') {
+                if (!state.current) {
+                    state.current = { id: Date.now() + Math.round(pt.x), points: [pt], color: state.color, width: state.brush, tx: 0, ty: 0 };
+                } else {
+                    const last = state.current.points[state.current.points.length - 1];
+                    // Only add point if it moved a little (reduces jitter)
+                    if (dist(last, pt) > 1.5) state.current.points.push(pt);
+                }
+            } else if (gesture === 'GRAB') {
+                if (prevMode !== 'GRAB') startGrab(pt);
+                updateGrab(pt);
+            } else if (gesture === 'ERASE') {
+                doErase(pt);
+            }
+            // PAUSE / IDLE: do nothing
+
+            render();
+            setStatus(gesture);
+        }
+
+        function setStatus(mode) {
+            const map = {
+                DRAW:  ['st-draw',  'Drawing'],
+                GRAB:  ['st-grab',  'Grab & Move'],
+                ERASE: ['st-erase', 'Erasing'],
+                PAUSE: ['st-pause', 'Paused'],
+                IDLE:  ['st-idle',  'Show your hand']
+            };
+            const [cls, txt] = map[mode] || map.IDLE;
+            statusEl.className = 'status ' + cls;
+            statusEl.innerHTML = '<span class="dot"></span>' + txt;
+        }
+
+        // ---------- Rendering ----------
+        function drawStroke(stroke, highlight) {
+            const pts = stroke.points;
+            if (pts.length < 2) return;
+            ctx.save();
+            ctx.translate(stroke.tx, stroke.ty);
+
+            ctx.beginPath();
+            ctx.moveTo(pts[0].x, pts[0].y);
+            for (let i = 1; i < pts.length; i++) {
+                const p1 = pts[i - 1], p2 = pts[i];
+                const mid = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 };
+                ctx.quadraticCurveTo(p1.x, p1.y, mid.x, mid.y);
+            }
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+
+            // Neon glow
+            ctx.strokeStyle = stroke.color;
+            ctx.lineWidth = stroke.width;
+            ctx.shadowColor = stroke.color;
+            ctx.shadowBlur = highlight ? 26 : 14;
+            ctx.stroke();
+
+            // White inner core
+            ctx.shadowBlur = 0;
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = Math.max(1, stroke.width * 0.34);
+            ctx.stroke();
+
+            ctx.restore();
+        }
+
+        function drawCursor() {
+            if (!state.cursor) return;
+            const { x, y } = state.cursor;
+            ctx.save();
+            if (state.mode === 'DRAW') {
+                ring(x, y, 9, state.color, true);
+            } else if (state.mode === 'GRAB') {
+                ring(x, y, 14, '#00ff66', false);
+                dashedCircle(x, y, GRAB_RADIUS_FRAC * canvas.width, 'rgba(0,255,102,0.35)');
+            } else if (state.mode === 'ERASE') {
+                const r = ERASE_RADIUS_FRAC * canvas.width;
+                ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+                ctx.fillStyle = 'rgba(255,45,85,0.18)'; ctx.fill();
+                ctx.strokeStyle = '#ff2d55'; ctx.lineWidth = 2; ctx.stroke();
+            } else if (state.mode === 'PAUSE') {
+                ring(x, y, 12, '#ffcc00', false);
+            }
+            ctx.restore();
+        }
+
+        function ring(x, y, r, color, glow) {
+            ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+            ctx.fillStyle = color;
+            if (glow) { ctx.shadowColor = color; ctx.shadowBlur = 18; }
+            ctx.globalAlpha = 0.9; ctx.fill();
+            ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+        }
+        function dashedCircle(x, y, r, color) {
+            ctx.beginPath(); ctx.setLineDash([10, 8]);
+            ctx.arc(x, y, r, 0, Math.PI * 2);
+            ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.stroke();
+            ctx.setLineDash([]);
+        }
+
+        function render() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            for (const s of state.strokes) {
+                drawStroke(s, state.grabIds.includes(s.id));
+            }
+            if (state.current) drawStroke(state.current, false);
+            drawCursor();
+        }
+
+        // ---------- MediaPipe / camera bootstrap ----------
+        let hands = null, camera = null;
+
+        async function start() {
+            startScreen.classList.add('hidden');
+            loadingScreen.classList.remove('hidden');
+
+            if (typeof Hands === 'undefined' || typeof Camera === 'undefined') {
+                fail("Could not load the hand-tracking library. Check your internet connection and reload.");
+                return;
+            }
+
+            hands = new Hands({ locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}` });
+            hands.setOptions({
+                maxNumHands: 1,
+                modelComplexity: 1,
+                minDetectionConfidence: 0.7,
+                minTrackingConfidence: 0.6
+            });
+            hands.onResults(onResults);
+
+            try {
+                camera = new Camera(video, {
+                    onFrame: async () => { if (hands && video.readyState >= 2) await hands.send({ image: video }); },
+                    width: 1280,
+                    height: 720
+                });
+                await camera.start();
+            } catch (err) {
+                console.error(err);
+                fail("Camera access is required. Please allow the camera permission and reload. (" + (err && err.message ? err.message : err) + ")");
+            }
+        }
+
+        function fail(msg) {
+            loadingScreen.classList.add('hidden');
+            startScreen.classList.remove('hidden');
+            startErr.textContent = msg;
+            startErr.classList.remove('hidden');
+        }
+
+        startBtn.addEventListener('click', start);
+
+        // keyboard shortcuts (handy while testing)
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'z' && (e.ctrlKey || e.metaKey)) { state.strokes.pop(); }
+            if (e.key === 'Escape') { state.strokes = []; state.current = null; }
+        });
+    })();
+    </script>
+</body>
+
+</html>
